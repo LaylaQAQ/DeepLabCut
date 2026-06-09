@@ -8,14 +8,20 @@
 #
 # Licensed under GNU Lesser General Public License v3.0
 #
-"""Methods to create the configuration files for PyTorch DeepLabCut models"""
+"""Methods to create the configuration files for PyTorch DeepLabCut models."""
+
 from __future__ import annotations
 
 import copy
 from pathlib import Path
 
-from deeplabcut.core.config import read_config_as_dict, write_config
+from deeplabcut.core.config import read_config_as_dict
+from deeplabcut.core.config.project_config import ProjectConfig
+from deeplabcut.core.config.utils import ensure_plain_config
 from deeplabcut.core.weight_init import WeightInitialization
+from deeplabcut.pose_estimation_pytorch.config.inference import InferenceConfig
+from deeplabcut.pose_estimation_pytorch.config.pose import NetType, PoseConfig, PoseMetadata, TestConfig
+from deeplabcut.pose_estimation_pytorch.config.training import TrainSettingsConfig
 from deeplabcut.pose_estimation_pytorch.config.utils import (
     get_config_folder_path,
     load_backbones,
@@ -23,22 +29,20 @@ from deeplabcut.pose_estimation_pytorch.config.utils import (
     replace_default_values,
     update_config,
 )
-from deeplabcut.pose_estimation_pytorch.runners.inference import InferenceConfig
 from deeplabcut.pose_estimation_pytorch.task import Task
-from deeplabcut.utils import auxiliaryfunctions, auxfun_multianimal
+from deeplabcut.utils import auxfun_multianimal, auxiliaryfunctions
 
 
-def make_pytorch_pose_config(
-    project_config: dict,
-    pose_config_path: str | Path,
-    net_type: str | None = None,
+@ensure_plain_config
+def _load_pose_config_defaults(
+    project_config: ProjectConfig | dict,
+    net_type: NetType | str | None = None,
     top_down: bool = False,
     detector_type: str | None = None,
-    weight_init: WeightInitialization | None = None,
-    save: bool = False,
     ctd_conditions: int | str | Path | tuple[int, str] | tuple[int, int] | None = None,
 ) -> dict:
-    """Creates a PyTorch pose configuration file for a DeepLabCut project
+    """
+    Load the model config defaults (from model-specific yaml) for a given project and net_type.
 
     The base/ folder contains default configurations, such as data augmentations or
     heatmap heads (that can be used to predict pose or identity based on visual
@@ -57,8 +61,7 @@ def make_pytorch_pose_config(
     based on the project config file.
 
     Args:
-        project_config: the DeepLabCut project config
-        pose_config_path: the path where the pytorch pose configuration will be saved
+        project_config: the DeepLabCut project config (used to infer individuals, bodyparts and identity tracking)
         net_type: the architecture of the desired pose estimation model
         top_down: when the net_type is a backbone, whether to create a top-down model
             by associating a detector to the pose model. Required for multi-animal
@@ -66,21 +69,22 @@ def make_pytorch_pose_config(
             predict pose for single individuals).
         detector_type: for top-down pose models, the architecture of the desired object
             detection model
-        weight_init: Specify how model weights should be initialized. If None, ImageNet
-            pretrained weights from Timm will be loaded when training.
-        save: Whether to save the model configuration file to the ``pose_config_path``.
         ctd_conditions: int | str | Path | tuple[int, str] | tuple[int, int] , optional, default = None,
             If using a conditional-top-down (CTD) net_type, this argument needs to be specified.
             It defines the conditions that will be used with the CTD model.
             It can be either:
                 * A shuffle number (ctd_conditions: int), which must correspond to a bottom-up (BU) network type.
-                * A predictions file path (ctd_conditions: string | Path), which must correspond to a .json or .h5 predictions file.
-                * A shuffle number and a particular snapshot (ctd_conditions: tuple[int, str] | tuple[int, int]), which respectively correspond to a bottom-up (BU) network type and a particular snapshot name or index.
+                * A predictions file path (ctd_conditions: string | Path), which must correspond to a .json or .h5
+                predictions file.
+                * A shuffle number and a particular snapshot (ctd_conditions: tuple[int, str] | tuple[int, int]), which
+                respectively correspond to a bottom-up (BU) network type and a particular snapshot name or index.
 
 
     Returns:
-        the PyTorch pose configuration file
+        The model configuration defaults as a dictionary.
     """
+    # TODO JR 2026-01-27: Model configs are currently still first loaded as plain dictionaries.
+    # We probably want to move to using typed config classes in the future.
     multianimal_project = project_config.get("multianimalproject", False)
     individuals = project_config.get("individuals", ["single"])
     with_identity = project_config.get("identity")
@@ -91,10 +95,7 @@ def make_pytorch_pose_config(
         net_type = project_config.get("default_net_type", "resnet_50")
 
     configs_dir = get_config_folder_path()
-    pose_config = load_base_config(configs_dir)
-    pose_config = add_metadata(project_config, pose_config, pose_config_path)
-    pose_config["net_type"] = net_type
-
+    base_cfg = load_base_config(configs_dir)
     backbones = load_backbones(configs_dir)
     if net_type in backbones:
         if not top_down and multianimal_project:
@@ -141,14 +142,8 @@ def make_pytorch_pose_config(
     aug_filename = "aug_default.yaml" if task == Task.BOTTOM_UP else "aug_top_down.yaml"
     aug_cfg = {"data": read_config_as_dict(configs_dir / "base" / aug_filename)}
 
-    pose_config = update_config(pose_config, aug_cfg)
-
-    # add the model to the config
-    pose_config = update_config(pose_config, model_cfg)
-
-    # set the dataset from which to load weights
-    if weight_init is not None:
-        pose_config["train_settings"]["weight_init"] = weight_init.to_dict()
+    model_cfg = update_config(model_cfg, aug_cfg)
+    model_cfg = update_config(base_cfg, model_cfg)
 
     # add a unique bodypart head if needed
     if len(unique_bpts) > 0:
@@ -160,11 +155,11 @@ def make_pytorch_pose_config(
                 " animal projects or `dlcrnet_50` for multi-animal projects."
             )
 
-        pose_config = add_unique_bodypart_head(
+        model_cfg = add_unique_bodypart_head(
             configs_dir,
-            pose_config,
+            model_cfg,
             num_unique_bodyparts=len(unique_bpts),
-            backbone_output_channels=pose_config["model"]["backbone_output_channels"],
+            backbone_output_channels=model_cfg["model"]["backbone_output_channels"],
         )
 
     # add an identity head if needed
@@ -177,30 +172,95 @@ def make_pytorch_pose_config(
                 f" to train with identity, or set `identity: false`."
             )
 
-        pose_config = add_identity_head(
+        model_cfg = add_identity_head(
             configs_dir,
-            pose_config,
+            model_cfg,
             num_individuals=len(individuals),
-            backbone_output_channels=pose_config["model"]["backbone_output_channels"],
+            backbone_output_channels=model_cfg["model"]["backbone_output_channels"],
         )
 
-    pose_config["inference"] = InferenceConfig().to_dict()
+    model_cfg["inference"] = InferenceConfig().to_dict()
     # Add conditions for CTD models if specified
     if task == Task.COND_TOP_DOWN and ctd_conditions is not None:
-        _add_ctd_conditions(pose_config, ctd_conditions)
+        _add_ctd_conditions(model_cfg, ctd_conditions)
+    return model_cfg
 
-    # sort first-level keys to make it prettier
-    pose_config = dict(sorted(pose_config.items()))
+
+def make_pytorch_pose_config(
+    project_config: ProjectConfig | dict | Path | str,
+    pose_config_path: str | Path,
+    net_type: NetType | str | None = None,
+    top_down: bool = False,
+    detector_type: str | None = None,
+    weight_init: WeightInitialization | None = None,
+    save: bool = False,
+    ctd_conditions: int | str | Path | tuple[int, str] | tuple[int, int] | None = None,
+) -> PoseConfig:
+    """Creates a PyTorch pose configuration file for a DeepLabCut project
+
+    Args:
+        project_config: the DeepLabCut project config (used to infer individuals, bodyparts and identity tracking)
+        pose_config_path: the path where the pose config should be saved
+        net_type: the architecture of the desired pose estimation model
+        top_down: when the net_type is a backbone, whether to create a top-down model
+            by associating a detector to the pose model. Required for multi-animal
+            projects when net_type is a backbone (as a backbone + heatmap head can only
+            predict pose for single individuals).
+        detector_type: for top-down pose models, the architecture of the desired object
+            detection model
+        weight_init: Specify how model weights should be initialized. If None, ImageNet
+            pretrained weights from Timm will be loaded when training.
+        save: Whether to save the model configuration file to the ``pose_config_path``.
+        ctd_conditions: int | str | Path | tuple[int, str] | tuple[int, int] , optional, default = None,
+            If using a conditional-top-down (CTD) net_type, this argument needs to be specified.
+            It defines the conditions that will be used with the CTD model.
+            It can be either:
+                * A shuffle number (ctd_conditions: int), which must correspond to a
+                  bottom-up (BU) network type.
+                * A predictions file path (ctd_conditions: string | Path), which must
+                  correspond to a .json or .h5 predictions file.
+                * A shuffle number and a particular snapshot
+                  (ctd_conditions: tuple[int, str] | tuple[int, int]), which respectively
+                  correspond to a bottom-up (BU) network type and a snapshot name or index.
+    Returns:
+        the PyTorch pose configuration as a typed PoseConfig
+    """
+    # Get metadata from project config
+    project_config = ProjectConfig.from_any(project_config)
+    metadata = PoseMetadata.from_project_config(project_config)
+    metadata.pose_config_path = pose_config_path
+
+    if weight_init is not None:
+        weight_init = WeightInitialization.from_any(weight_init)
+
+    # Build initial config as a plain dict for the merge phase
+    # (update_config only deep-merges plain dicts, not typed configs)
+    pose_config_dict = PoseConfig(
+        net_type=NetType(net_type) if net_type is not None else None,
+        metadata=metadata,
+        train_settings=TrainSettingsConfig(weight_init=weight_init),
+    ).to_dict()
+
+    # Update default values for the specific model architecture and project config.
+    defaults: dict = _load_pose_config_defaults(
+        project_config.to_dict(),
+        net_type,
+        top_down,
+        detector_type,
+        ctd_conditions,
+    )
+    pose_config_dict = update_config(pose_config_dict, defaults)
+
+    # Validate and convert back to typed PoseConfig
+    pose_config = PoseConfig.from_dict(pose_config_dict)
 
     if save:
-        write_config(pose_config_path, pose_config, overwrite=True)
-
+        pose_config.to_yaml(pose_config_path, overwrite=True)
     return pose_config
 
 
-def _add_ctd_conditions(
-    model_cfg: dict, ctd_conditions: int | str | Path | tuple[int, str] | tuple[int, int]
-):
+@ensure_plain_config
+def _add_ctd_conditions(model_cfg: dict, ctd_conditions: int | str | Path | tuple[int, str] | tuple[int, int]):
     """
     Args:
         model_cfg: dict, contents of pytorch_config.yaml
@@ -222,12 +282,12 @@ def _add_ctd_conditions(
         if not ctd_conditions.exists():
             raise FileNotFoundError(f"Invalid path: {ctd_conditions}")
         if ctd_conditions.suffix not in (".h5", ".json"):
-            raise ValueError(f"Invalid conditions file extension.")
+            raise ValueError("Invalid conditions file extension.")
         conditions = str(ctd_conditions.resolve())
 
     elif isinstance(ctd_conditions, tuple):
         if len(ctd_conditions) != 2:
-            raise ValueError(f"Invalid conditions tuple length.")
+            raise ValueError("Invalid conditions tuple length.")
         if not isinstance(ctd_conditions[0], int):
             raise TypeError("Conditions shuffle number must be of type int.")
         if isinstance(ctd_conditions[1], int):
@@ -238,9 +298,7 @@ def _add_ctd_conditions(
         elif isinstance(ctd_conditions[1], str):
             conditions = {"shuffle": ctd_conditions[0], "snapshot": ctd_conditions[1]}
         else:
-            raise TypeError(
-                "Conditions snapshot must be of type int (index) or string (snapshot name)."
-            )
+            raise TypeError("Conditions snapshot must be of type int (index) or string (snapshot name).")
     else:
         raise TypeError("Conditions ctd_conditions is of invalid type.")
 
@@ -248,25 +306,28 @@ def _add_ctd_conditions(
 
 
 def make_pytorch_test_config(
-    model_config: dict,
+    model_config: PoseConfig | dict | str | Path,
     test_config_path: str | Path,
     save: bool = False,
-) -> dict:
+) -> TestConfig:
     """Creates the test configuration for a model
 
     Args:
-        model_config: The PyTorch config for the model.
+        model_config (PoseConfig | dict | str | Path): The PyTorch pose configuration.
         test_config_path: The path of the test config
         save: Whether to save the test config to ``test_config_path``.
 
     Returns:
-        The test configuration file.
+        The test configuration as a typed TestConfig.
     """
+    # Validate the model config against the PoseConfig pydantic model
+    model_config = PoseConfig.from_any(model_config)
+
     bodyparts = model_config["metadata"]["bodyparts"]
     unique_bodyparts = model_config["metadata"]["unique_bodyparts"]
     all_joint_names = bodyparts + unique_bodyparts
 
-    test_config = dict(
+    test_config = TestConfig(
         dataset=model_config["metadata"]["project_path"],
         dataset_type="multi-animal-imgaug",  # required for downstream tracking
         num_joints=len(all_joint_names),
@@ -277,7 +338,7 @@ def make_pytorch_test_config(
         scoremap_dir="test",
     )
     if save:
-        write_config(test_config_path, test_config)
+        test_config.to_yaml(test_config_path, overwrite=True)
 
     return test_config
 
@@ -351,9 +412,8 @@ def make_basic_project_config(
     )
 
 
-def add_metadata(
-    project_config: dict, config: dict, pose_config_path: str | Path
-) -> dict:
+@ensure_plain_config
+def add_metadata(project_config: dict, config: dict, pose_config_path: str | Path) -> dict:
     """Adds metadata to a pytorch pose configuration
 
     Args:
@@ -383,9 +443,8 @@ def create_backbone_with_heatmap_model(
     bodyparts: list[str],
     top_down: bool,
 ) -> dict:
-    """
-    Creates a simple heatmap pose estimation model, composed of a backbone and a head
-    predicting heatmaps and location refinement maps
+    """Creates a simple heatmap pose estimation model, composed of a backbone and a head
+    predicting heatmaps and location refinement maps.
 
     Args:
         configs_dir: path to the DeepLabCut "configs" directory
@@ -423,9 +482,7 @@ def create_backbone_with_heatmap_model(
         bodypart_head_name = "head_topdown.yaml"
 
     # add a bodypart head
-    bodypart_head_config = read_config_as_dict(
-        configs_dir / "base" / bodypart_head_name
-    )
+    bodypart_head_config = read_config_as_dict(configs_dir / "base" / bodypart_head_name)
     model_config["model"]["heads"] = {
         "bodypart": replace_default_values(
             bodypart_head_config,
@@ -443,8 +500,7 @@ def create_backbone_with_paf_model(
     bodyparts: list[str],
     paf_parameters: dict,
 ) -> dict:
-    """
-    Creates a pose estimation model, composed of a backbone and a head predicting
+    """Creates a pose estimation model, composed of a backbone and a head predicting
     heatmaps, location refinement maps and part affinity fields for multi-animal pose
     estimation.
 
@@ -463,9 +519,7 @@ def create_backbone_with_paf_model(
     backbone_output_channels = model_config["model"]["backbone_output_channels"]
 
     # add a bodypart head
-    bodypart_head_config = read_config_as_dict(
-        configs_dir / "base" / f"head_bodyparts_with_paf.yaml"
-    )
+    bodypart_head_config = read_config_as_dict(configs_dir / "base" / "head_bodyparts_with_paf.yaml")
     model_config["model"]["heads"] = {
         "bodypart": replace_default_values(
             bodypart_head_config,
@@ -484,7 +538,7 @@ def add_detector(
     num_individuals: int,
     detector_type: str | None = None,
 ) -> dict:
-    """Adds a detector to a model
+    """Adds a detector to a model.
 
     Args:
         configs_dir: path to the DeepLabCut "configs" directory
@@ -518,7 +572,7 @@ def add_unique_bodypart_head(
     num_unique_bodyparts: int,
     backbone_output_channels: int,
 ) -> dict:
-    """Adds a unique bodypart head to a model
+    """Adds a unique bodypart head to a model.
 
     Args:
         configs_dir: path to the DeepLabCut "configs" directory
@@ -546,7 +600,7 @@ def add_identity_head(
     num_individuals: int,
     backbone_output_channels: int,
 ) -> dict:
-    """Adds an identity head to a model
+    """Adds an identity head to a model.
 
     Args:
         configs_dir: path to the DeepLabCut "configs" directory
@@ -573,10 +627,8 @@ def _get_paf_parameters(
     num_limbs_threshold: int = 105,
     paf_graph_degree: int = 6,
 ) -> dict:
-    """Gets values for PAF parameters from the project configuration"""
-    paf_graph = [
-        [i, j] for i in range(len(bodyparts)) for j in range(i + 1, len(bodyparts))
-    ]
+    """Gets values for PAF parameters from the project configuration."""
+    paf_graph = [[i, j] for i in range(len(bodyparts)) for j in range(i + 1, len(bodyparts))]
     num_limbs = len(paf_graph)
     # If the graph is unnecessarily large (with 15+ keypoints by default),
     # we randomly prune it to a size guaranteeing an average node degree of 6;

@@ -18,8 +18,13 @@ from dlclibrary import download_huggingface_model
 
 import deeplabcut.pose_estimation_pytorch.config.utils as config_utils
 from deeplabcut.core.config import read_config_as_dict
+from deeplabcut.core.config.project_config import ProjectConfig
 from deeplabcut.pose_estimation_pytorch.config.make_pose_config import add_metadata
+from deeplabcut.pose_estimation_pytorch.config.pose import PoseConfig
 from deeplabcut.utils import auxiliaryfunctions
+
+# COCO category ID for the "person" class.
+COCO_PERSON_CATEGORY_ID = 1
 
 
 def get_model_configs_folder_path() -> Path:
@@ -29,9 +34,7 @@ def get_model_configs_folder_path() -> Path:
 
 def get_project_configs_folder_path() -> Path:
     """Returns: the folder containing the SuperAnimal project configuration files"""
-    return (
-        Path(auxiliaryfunctions.get_deeplabcut_path()) / "modelzoo" / "project_configs"
-    )
+    return Path(auxiliaryfunctions.get_deeplabcut_path()) / "modelzoo" / "project_configs"
 
 
 def get_snapshot_folder_path() -> Path:
@@ -91,8 +94,8 @@ def load_super_animal_config(
     detector_name: str | None = None,
     max_individuals: int = 30,
     device: str | None = None,
-) -> dict:
-    """Loads the model configuration file for a model, detector and SuperAnimal
+) -> PoseConfig:
+    """Loads the model configuration file for a model, detector and SuperAnimal.
 
     Args:
         super_animal: The name of the SuperAnimal for which to create the model config.
@@ -102,31 +105,29 @@ def load_super_animal_config(
         device: The device to use to train/run inference on the model
 
     Returns:
-        The model configuration for a SuperAnimal-pretrained model.
+        PoseConfig: The model configuration for a SuperAnimal-pretrained model.
     """
     project_cfg_path = get_super_animal_project_config_path(super_animal=super_animal)
-    project_config = read_config_as_dict(project_cfg_path)
+    project_config = ProjectConfig.from_yaml(project_cfg_path)
 
     model_cfg_path = get_super_animal_model_config_path(model_name=model_name)
-    model_config = read_config_as_dict(model_cfg_path)
+    model_config = PoseConfig.from_yaml(model_cfg_path)
     model_config = add_metadata(project_config, model_config, model_cfg_path)
     model_config = update_config(model_config, max_individuals, device)
 
     if detector_name is None and super_animal != "superanimal_humanbody":
-        model_config["method"] = "BU"
+        model_config["method"] = "bu"
     else:
-        model_config["method"] = "TD"
+        model_config["method"] = "td"
         if super_animal != "superanimal_humanbody":
-            detector_cfg_path = get_super_animal_model_config_path(
-                model_name=detector_name
-            )
+            detector_cfg_path = get_super_animal_model_config_path(model_name=detector_name)
             detector_cfg = read_config_as_dict(detector_cfg_path)
             model_config["detector"] = detector_cfg
-    return model_config
+    return PoseConfig.from_any(model_config)
 
 
 def download_super_animal_snapshot(dataset: str, model_name: str) -> Path:
-    """Downloads a SuperAnimal snapshot
+    """Downloads a SuperAnimal snapshot.
 
     Args:
         dataset: The name of the SuperAnimal dataset for which to download a snapshot.
@@ -144,7 +145,9 @@ def download_super_animal_snapshot(dataset: str, model_name: str) -> Path:
     model_path = snapshot_dir / model_filename
 
     download_huggingface_model(
-        model_name, target_dir=str(snapshot_dir), rename_mapping=model_filename
+        model_name,
+        target_dir=str(snapshot_dir),
+        rename_mapping={model_filename: model_filename},
     )
     if not model_path.exists():
         raise RuntimeError(f"Failed to download {model_name} to {model_path}")
@@ -159,14 +162,14 @@ def get_gpu_memory_map():
         encoding="utf-8",
     )
     gpu_memory = [int(x) for x in result.strip().split("\n")]
-    gpu_memory_map = dict(zip(range(len(gpu_memory)), gpu_memory))
+    gpu_memory_map = dict(zip(range(len(gpu_memory)), gpu_memory, strict=False))
 
     return gpu_memory_map
 
 
 def select_device():
     if torch.cuda.is_available():
-        return torch.device(f"cuda:0")
+        return torch.device("cuda:0")
     else:
         return torch.device("cpu")
 
@@ -176,24 +179,32 @@ def raise_warning_if_called_directly():
     caller_frame = inspect.getouterframes(current_frame, 2)
     caller_name = caller_frame[1].filename
 
-    if not "pose_estimation_" in caller_name:
+    if "pose_estimation_" not in caller_name:
         warnings.warn(
             f"{caller_name} is intended for internal use only and should not be called directly.",
             UserWarning,
+            stacklevel=2,
         )
 
 
-def update_config(config: dict, max_individuals: int, device: str):
-    """Loads the model configuration file for a model, detector and SuperAnimal
+# TODO @deruyter92: This logic is currently completely separated from
+# the PoseConfig logic elsewhere. We should put this in line with the rest of the codebase.
+def update_config(
+    config: PoseConfig | dict | str | Path,
+    max_individuals: int,
+    device: str | None,
+) -> PoseConfig:
+    """Update placeholder values in a SuperAnimal pose configuration.
 
     Args:
-        config: The default model configuration file.
+        config (PoseConfig | dict | str | Path): The pose configuration to update.
         max_individuals: The maximum number of detections to make in an image
         device: The device to use to train/run inference on the model
 
     Returns:
-        The model configuration for a SuperAnimal-pretrained model.
+        PoseConfig: The updated pose configuration.
     """
+    config = PoseConfig.from_any(config).to_dict()
     config = config_utils.replace_default_values(
         config,
         num_bodyparts=len(config["metadata"]["bodyparts"]),
@@ -202,8 +213,9 @@ def update_config(config: dict, max_individuals: int, device: str):
     )
     config["metadata"]["individuals"] = [f"animal{i}" for i in range(max_individuals)]
 
-    config["device"] = device
-    if config.get("detector", None) is not None:
-        config["detector"]["device"] = device
+    resolved_device = device if device is not None else "auto"
+    config["device"] = resolved_device
+    if config.get("detector") is not None:
+        config["detector"]["device"] = resolved_device
 
-    return config
+    return PoseConfig.from_dict(config)
